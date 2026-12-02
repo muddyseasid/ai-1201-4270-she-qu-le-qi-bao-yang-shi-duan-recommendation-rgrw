@@ -5,10 +5,13 @@ from unittest import TestCase
 from reedservice.schema import BenchInquiry, RepairSlot, WorkshopReview
 from reedservice.bench_slots import service
 from reedservice.bench_slots import retrieval as engine
+from reedservice.bench_slots.contracts import WorkshopSlot
 
 
 DATA = json.loads((Path(__file__).resolve().parents[1] / 'sample_data' / 'reed_bench_availability.json').read_text(encoding='utf-8'))
 ROWS = DATA['seed']['operations']['bench_slots']
+DECODED = [WorkshopSlot.parse(row) for row in ROWS]
+GRANTED = [WorkshopSlot.parse(dict(row, access_class='desk' if row['ref'] != 'replacement-c' else 'other')) for row in ROWS]
 BASE_FACTS = ('report_at', 'certification', 'appointment_at', 'turnover_bias')
 CLOCK = DATA['demand']['at']
 
@@ -68,3 +71,58 @@ class TestBusinessRules(TestCase):
         pairs = list(service.index_rows(ROWS))
         self.assertEqual(len(set(pairs)), len(pairs))
         self.assertGreater(len(pairs), len(ROWS))
+
+    def test_shared_verification_budget_truncates_recall(self):
+        # Both recall lanes spend one shared per-request verification budget.
+        frame = incoming()
+        engine.lexical_candidates(frame, DECODED, budget=1)
+        self.assertEqual(frame.bench_trace['recall']['terms'], 1)
+        self.assertEqual(frame.bench_trace['recall']['booking_feature_map'], 1)
+        self.assertEqual(frame.bench_trace['recall_budget']['verified'], 1)
+        self.assertTrue(frame.bench_trace['recall_budget']['truncated'])
+
+    def test_verified_candidates_survive_budget_truncation(self):
+        # Once the shared budget is spent, already-verified candidates are still delivered.
+        frame = incoming()
+        engine.lexical_candidates(frame, DECODED, budget=1)
+        self.assertIn(ROWS[0]['ref'], frame.available_benches)
+        self.assertEqual(frame.bench_trace['recall_budget']['remaining'], 0)
+
+    def test_permission_isolated_candidates_are_not_counted(self):
+        # Unviewable benches do not spend budget nor change visible ordering or recall counts.
+        frame = incoming()
+        frame.instrument_terms = tuple(ROWS[0]['keywords'])
+        frame.internal['grants'] = set()
+        engine.lexical_candidates(frame, DECODED)
+        self.assertEqual(frame.available_benches, {})
+        self.assertEqual(frame.bench_trace['recall']['terms'], 0)
+        self.assertEqual(frame.bench_trace['recall_budget']['verified'], 0)
+
+    def test_permitted_candidates_follow_visible_order(self):
+        # Only granted access classes are scored; hidden benches neither rank nor consume budget.
+        frame = incoming()
+        frame.instrument_terms = tuple(ROWS[0]['keywords'])
+        frame.internal['grants'] = {'desk'}
+        engine.lexical_candidates(frame, GRANTED, budget=10)
+        self.assertIn(ROWS[0]['ref'], frame.available_benches)
+        self.assertNotIn(ROWS[2]['ref'], frame.available_benches)
+        self.assertEqual(frame.bench_trace['recall_budget']['verified'], 2)
+        self.assertEqual(frame.bench_trace['recall_budget']['remaining'], 8)
+
+    def test_shared_budget_is_configured_on_the_frame(self):
+        frame = incoming()
+        frame.internal['candidate_budget'] = 1
+        engine.lexical_candidates(frame, DECODED)
+        self.assertEqual(frame.bench_trace['recall_budget']['limit'], 1)
+        self.assertTrue(frame.bench_trace['recall_budget']['truncated'])
+
+    def test_missing_terms_are_supplemented_by_domain_recall(self):
+        # Lexical lane finds nothing; certified benches with a live window still join the fused ranking.
+        frame = incoming()
+        frame.instrument_terms = ('unmatchedtoken',)
+        engine.lexical_candidates(frame, DECODED)
+        self.assertEqual(frame.bench_trace['recall']['terms'], 0)
+        self.assertGreater(frame.bench_trace['recall']['booking_feature_map'], 0)
+        recalled = {ref for ref, entry in frame.available_benches.items() if entry.repair_facts.get('recall')}
+        self.assertTrue({ROWS[0]['ref'], ROWS[1]['ref']} <= recalled)
+        self.assertNotIn(ROWS[2]['ref'], frame.available_benches)

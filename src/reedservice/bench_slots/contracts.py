@@ -63,6 +63,7 @@ def metric_sample(value, name):
     }
 
 ROW_FIELDS = {
+    'access_class': key,
     'source_trace': lambda value, name: validate_supplier_trace(value, name),
     'search_hint': string_tags,
     'location_code': key,
